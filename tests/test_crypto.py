@@ -283,6 +283,102 @@ class TestFingerprint(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     crypto.fingerprint_matches(self.key_a, bad)
 
+class TestPacketAcceptance(unittest.TestCase):
+
+    def setUp(self):
+        self.key = crypto.generate_aes_key()
+
+    def _packet(self, seq, key=None):
+        """Build (seq, nonce, ciphertext, tag) the way the sender does."""
+        key = key or self.key
+        nonce, ct = crypto.aes_encrypt(key, os.urandom(256))
+        return seq, nonce, ct, crypto.packet_tag(key, seq, nonce, ct)
+
+    def _check(self, packet, last_accepted):
+        seq, nonce, ct, tag = packet
+        return crypto.check_packet(self.key, seq, nonce, ct, tag, last_accepted)
+
+    def test_case_23_first_packet_is_accepted(self):
+        d = self._check(self._packet(1), last_accepted=0)
+        self.assertEqual(d.status, crypto.PACKET_ACCEPTED)
+        self.assertEqual(d.missing, 0)
+
+    def test_case_24_bad_hmac_is_rejected_before_sequence_check(self):
+        # Wrong key, seq far ahead: rejected as bad HMAC, no gap reported.
+        d = self._check(self._packet(500, key=crypto.generate_aes_key()), last_accepted=0)
+        self.assertEqual(d, crypto.PacketDecision(crypto.PACKET_BAD_HMAC, 0))
+        # Tampered ciphertext with an old seq: still bad HMAC, not "dropped".
+        seq, nonce, ct, tag = self._packet(3)
+        bad_ct = bytes([ct[0] ^ 1]) + ct[1:]
+        d = self._check((seq, nonce, bad_ct, tag), last_accepted=10)
+        self.assertEqual(d.status, crypto.PACKET_BAD_HMAC)
+
+    def test_case_25_duplicate_and_out_of_order_are_dropped(self):
+        for seq in (5, 4, 1):   # replay of last accepted, then older packets
+            with self.subTest(seq=seq):
+                d = self._check(self._packet(seq), last_accepted=5)
+                self.assertEqual(d.status, crypto.PACKET_DROPPED)
+                self.assertEqual(d.missing, 0)
+
+    def test_case_26_gap_is_accepted_and_counted(self):
+        d = self._check(self._packet(7), last_accepted=3)
+        self.assertEqual(d.status, crypto.PACKET_ACCEPTED)
+        self.assertEqual(d.missing, 3)   # seq 4, 5, 6 were skipped
+
+    def test_case_27_forged_packet_does_not_block_real_traffic(self):
+        """Simulates the receiver loop: a forged huge-seq packet must not
+        advance last_accepted, so genuine packets are still accepted."""
+        last_accepted = 0
+        forged = self._packet(crypto.MAX_SEQ, key=crypto.generate_aes_key())
+        d = self._check(forged, last_accepted)
+        if d.status == crypto.PACKET_ACCEPTED:
+            last_accepted = forged[0]
+        self.assertEqual(d.status, crypto.PACKET_BAD_HMAC)
+        self.assertEqual(last_accepted, 0)
+
+        d = self._check(self._packet(1), last_accepted)
+        self.assertEqual(d.status, crypto.PACKET_ACCEPTED)
+
+class TestHandshakeValidation(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cls.other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cls.size = cls.priv.key_size // 8   # 256
+
+    def test_case_28_recv_wrapped_key_accepts_exact_length_with_partial_reads(self):
+        blob = os.urandom(self.size)
+        data = self.size.to_bytes(4, "big") + blob
+        got = crypto.recv_wrapped_key(FakeSocket(data, max_read=7), self.size)
+        self.assertEqual(got, blob)
+
+    def test_case_29_recv_wrapped_key_rejects_wrong_length_before_body(self):
+        """Only the 4-byte header is available, so a ProtocolError (not the
+        'socket closed' ConnectionError) proves the body was never read."""
+        for bad in (0, self.size - 1, self.size + 1, 0xFFFFFFFF):
+            with self.subTest(length=bad):
+                with self.assertRaises(crypto.ProtocolError):
+                    crypto.recv_wrapped_key(FakeSocket(bad.to_bytes(4, "big")), self.size)
+
+    def test_case_30_unwrap_session_key_roundtrip(self):
+        key = crypto.generate_aes_key()
+        wrapped = crypto.rsa_wrap_key(self.priv.public_key(), key)
+        self.assertEqual(crypto.unwrap_session_key(self.priv, wrapped), key)
+
+    def test_case_31_unwrap_session_key_rejects_bad_input(self):
+        good_key = crypto.generate_aes_key()
+        cases = {
+            "random bytes, right size": os.urandom(self.size),
+            "wrong ciphertext size": os.urandom(self.size - 1),
+            "wrapped for a different key pair": crypto.rsa_wrap_key(self.other.public_key(), good_key),
+            "16-byte key wrapped correctly": crypto.rsa_wrap_key(self.priv.public_key(), os.urandom(16)),
+        }
+        for name, wrapped in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(crypto.ProtocolError):
+                    crypto.unwrap_session_key(self.priv, wrapped)
+                    
 class TestPerformance(unittest.TestCase):
 
     def test_case_11_aes_fast_enough_for_realtime_audio(self):

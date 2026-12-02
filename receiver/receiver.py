@@ -42,24 +42,32 @@ def run(mode: str, listen_port: int) -> None:
         
     print(f"[RECEIVER] Connected from {addr}")
 
-    # ---- Step 1: establish the AES session key --------------------------
-    mode_flag = crypto.recv_exact(conn, 4)
-    if mode_flag == b"WEAK":
-        if mode != "weak":
-            print("[RECEIVER] WARNING: sender used WEAK mode but --mode secure was requested.")
-        aes_key = config.STATIC_DEMO_KEY
-        print("[RECEIVER] Using STATIC pre-shared key (Run 1 / Run 2).")
-    elif mode_flag == b"SECR":
-        private_key_path = os.path.join(os.path.dirname(__file__), "..", config.RECEIVER_PRIVATE_KEY_PATH)
-        print(f"[RECEIVER] Loading MY RSA PRIVATE key from {private_key_path}")
-        private_key = crypto.rsa_load_private_key(private_key_path)
-        length_bytes = crypto.recv_exact(conn, 4)
-        wrapped_len = int.from_bytes(length_bytes, "big")
-        wrapped_key = crypto.recv_exact(conn, wrapped_len)
-        aes_key = crypto.rsa_unwrap_key(private_key, wrapped_key)
-        print("[RECEIVER] Unwrapped the AES session key with my RSA private key.")
-    else:
-        raise ValueError(f"Unknown mode flag: {mode_flag!r}")
+        # ---- Step 1: establish the AES session key --------------------------
+    try:
+        mode_flag = crypto.recv_exact(conn, 4)
+        if mode_flag == b"WEAK":
+            if mode != "weak":
+                raise crypto.ProtocolError(
+                    "mode mismatch: sender used WEAK but this receiver is --mode secure")
+            aes_key = config.STATIC_DEMO_KEY
+            print("[RECEIVER] Using STATIC pre-shared key (Run 1 / Run 2).")
+        elif mode_flag == b"SECR":
+            if mode != "secure":
+                raise crypto.ProtocolError(
+                    "mode mismatch: sender used SECURE but this receiver is --mode weak")
+            private_key_path = os.path.join(os.path.dirname(__file__), "..", config.RECEIVER_PRIVATE_KEY_PATH)
+            print(f"[RECEIVER] Loading MY RSA PRIVATE key from {private_key_path}")
+            private_key = crypto.rsa_load_private_key(private_key_path)
+            wrapped_key = crypto.recv_wrapped_key(conn, private_key.key_size // 8)
+            aes_key = crypto.unwrap_session_key(private_key, wrapped_key)
+            print("[RECEIVER] Unwrapped the AES session key with my RSA private key.")
+        else:
+            raise crypto.ProtocolError(f"Unknown mode flag: {mode_flag!r}")
+    except ConnectionError as e:   # includes ProtocolError and "socket closed early"
+        print(f"[RECEIVER] Handshake failed ({type(e).__name__}: {e}). Closing connection.")
+        conn.close()
+        listener.close()
+        return
 
     # ---- Step 2: receive, verify, decrypt, play -------------------------
     speaker = audio_io.SpeakerStream()
@@ -76,24 +84,25 @@ def run(mode: str, listen_port: int) -> None:
             body = crypto.recv_packet(conn)
             seq, nonce, tag, ciphertext = crypto.unpack_packet(body)
 
-            if not crypto.packet_verify(aes_key, seq, nonce, ciphertext, tag):
+            decision = crypto.check_packet(aes_key, seq, nonce, ciphertext, tag, last_accepted)
+
+            if decision.status == crypto.PACKET_BAD_HMAC:
                 # Bad tag: do NOT touch sequence state.
                 rejected_count += 1
                 print(f"[RECEIVER] !! INTEGRITY CHECK FAILED on packet {packet_count} "
                       f"(claimed seq {seq}) -- chunk was modified in transit. Rejecting it "
                       f"(playing silence instead of corrupted audio).")
                 plain = b"\x00" * (len(ciphertext))
-            elif seq <= last_accepted:
+            elif decision.status == crypto.PACKET_DROPPED:
                 # Authentic but duplicate or out-of-order: drop silently, no state change.
                 dropped_count += 1
                 print(f"[RECEIVER] !! Dropped seq {seq} (last accepted {last_accepted}): "
                       f"duplicate or out-of-order packet.")
                 continue
             else:
-                if seq > last_accepted + 1:
-                    gap = seq - last_accepted - 1
-                    missing_count += gap
-                    print(f"[RECEIVER] Gap: {gap} packet(s) missing before seq {seq}.")
+                if decision.missing:
+                    missing_count += decision.missing
+                    print(f"[RECEIVER] Gap: {decision.missing} packet(s) missing before seq {seq}.")
                 last_accepted = seq   # updated only AFTER the tag verified
                 plain = crypto.aes_decrypt(aes_key, nonce, ciphertext)
 

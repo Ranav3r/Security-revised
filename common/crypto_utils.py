@@ -73,6 +73,7 @@ import hmac as _hmac_stdlib
 import hashlib
 import struct
 import re
+from typing import NamedTuple
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.hazmat.primitives import hashes, serialization
@@ -229,6 +230,32 @@ def packet_verify(key: bytes, seq: int, nonce: bytes, ciphertext: bytes, tag: by
     """Constant-time check of a tag made by packet_tag."""
     return hmac_verify(key, _seq_bytes(seq) + nonce + ciphertext, tag)
 
+# Packet acceptance decision (shared by the receiver and the tests)
+PACKET_ACCEPTED = "accepted"
+PACKET_BAD_HMAC = "bad_hmac"          # tag did not verify; sequence state must not change
+PACKET_DROPPED = "dropped"            # authentic, but seq <= last_accepted (duplicate / out-of-order)
+
+
+class PacketDecision(NamedTuple):
+    status: str
+    missing: int = 0   # packets skipped by a gap; only non-zero when accepted
+
+
+def check_packet(key: bytes, seq: int, nonce: bytes, ciphertext: bytes,
+                 tag: bytes, last_accepted: int) -> PacketDecision:
+    """Decide what to do with one received packet. Pure: changes no state.
+
+    1. HMAC is checked FIRST. A bad tag is rejected no matter what seq claims.
+    2. An authentic packet with seq <= last_accepted is dropped.
+    3. Otherwise it is accepted; `missing` counts skipped sequence numbers.
+
+    The caller must set last_accepted = seq ONLY when the status is accepted.
+    """
+    if not packet_verify(key, seq, nonce, ciphertext, tag):
+        return PacketDecision(PACKET_BAD_HMAC)
+    if seq <= last_accepted:
+        return PacketDecision(PACKET_DROPPED)
+    return PacketDecision(PACKET_ACCEPTED, seq - last_accepted - 1)
 
 def pack_packet(seq: int, nonce: bytes, tag: bytes, ciphertext: bytes) -> bytes:
     if len(nonce) != NONCE_SIZE:
@@ -275,6 +302,28 @@ def recv_packet(sock) -> bytes:
                             f"[{PACKET_OVERHEAD}, {MAX_PACKET_BODY}]")
     return recv_exact(sock, length)
 
+def recv_wrapped_key(sock, expected_len: int) -> bytes:
+    """Read the SECURE-mode handshake body: [4B big-endian length][wrapped key].
+    The length must equal expected_len EXACTLY (the RSA modulus size in bytes);
+    it is checked BEFORE any key bytes are read."""
+    (length,) = struct.unpack("!I", recv_exact(sock, 4))
+    if length != expected_len:
+        raise ProtocolError(f"wrapped key length {length} != expected {expected_len}")
+    return recv_exact(sock, length)
+
+
+def unwrap_session_key(private_key, wrapped_key: bytes) -> bytes:
+    """rsa_unwrap_key plus validation. Raises ProtocolError if the RSA
+    decryption fails or the result is not exactly AES_KEY_SIZE bytes."""
+    try:
+        aes_key = rsa_unwrap_key(private_key, wrapped_key)
+    except ValueError as e:
+        raise ProtocolError("RSA unwrap failed: wrapped key is invalid or was not "
+                            "made for this receiver's public key") from e
+    if len(aes_key) != AES_KEY_SIZE:
+        raise ProtocolError(f"unwrapped session key is {len(aes_key)} bytes, "
+                            f"expected {AES_KEY_SIZE}")
+    return aes_key
 
 # --------------------------------------------------------------------------
 # Public-key fingerprint (sender authenticates the receiver's RSA key)
