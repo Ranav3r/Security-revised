@@ -355,3 +355,19 @@ def fingerprint_matches(public_key, expected: str) -> bool:
     actual = public_key_fingerprint(public_key)
     wanted = normalize_fingerprint(expected)
     return _hmac_stdlib.compare_digest(actual.encode("ascii"), wanted.encode("ascii"))
+
+def check_receiver_fingerprint(public_key, expected) -> None:
+    """Mandatory fingerprint rule for secure mode.
+    Raises ValueError if `expected` is missing, malformed, or does not match
+    public_key. Returns None on success."""
+    if expected is None or not expected.strip():
+        raise ValueError("a receiver fingerprint is required in secure mode "
+                         "(use --receiver-fingerprint)")
+    try:
+        matches = fingerprint_matches(public_key, expected)
+    except ValueError as e:
+        raise ValueError(f"invalid receiver fingerprint: {e}") from e
+    if not matches:
+        raise ValueError("receiver fingerprint MISMATCH: the public key file does not match "
+                         "the fingerprint you supplied (the key file's fingerprint is "
+                         f"{public_key_fingerprint(public_key)})")

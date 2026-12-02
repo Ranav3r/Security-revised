@@ -12,7 +12,7 @@ ARP-spoofing attack), exactly as drawn in the course's network diagrams.
 
 Usage:
     python sender/sender.py --mode weak      # Run 1 and Run 2 (static key)
-    python sender/sender.py --mode secure    # Run 3 (RSA-secured session key)
+        python sender/sender.py --mode secure --receiver-fingerprint "<64 hex chars>"   # Run 3
 
 Press Ctrl+C to stop.
 """
@@ -28,8 +28,21 @@ import crypto_utils as crypto  # noqa: E402
 import config  # noqa: E402
 
 
-def run(mode: str, target_ip: str, target_port: int) -> None:
+def run(mode: str, target_ip: str, target_port: int, receiver_fingerprint: str | None = None) -> None:
     print(f"[SENDER] Mode = {mode.upper()}")
+
+    # ---- Secure mode: authenticate the receiver's public key BEFORE connecting ----
+    receiver_public_key = None
+    if mode == "secure":
+        public_key_path = os.path.join(os.path.dirname(__file__), "..", config.RECEIVER_PUBLIC_KEY_PATH)
+        print(f"[SENDER] Loading receiver's RSA PUBLIC key from {public_key_path}")
+        receiver_public_key = crypto.rsa_load_public_key(public_key_path)
+        try:
+            crypto.check_receiver_fingerprint(receiver_public_key, receiver_fingerprint)
+        except ValueError as e:
+            raise SystemExit(f"[SENDER] ERROR: {e}") from e
+        print("[SENDER] Receiver public key fingerprint verified.")
+
     print(f"[SENDER] Connecting to {target_ip}:{target_port} ...")
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -47,9 +60,6 @@ def run(mode: str, target_ip: str, target_port: int) -> None:
     elif mode == "secure":
         print("[SENDER] Generating a fresh random AES-256 session key ...")
         aes_key = crypto.generate_aes_key()
-        public_key_path = os.path.join(os.path.dirname(__file__), "..", config.RECEIVER_PUBLIC_KEY_PATH)
-        print(f"[SENDER] Loading receiver's RSA PUBLIC key from {public_key_path}")
-        receiver_public_key = crypto.rsa_load_public_key(public_key_path)
         wrapped_key = crypto.rsa_wrap_key(receiver_public_key, aes_key)
         print(f"[SENDER] Session key wrapped with RSA-OAEP ({len(wrapped_key)} bytes). Sending ...")
         sock.sendall(b"SECR")
@@ -101,7 +111,11 @@ if __name__ == "__main__":
                               "use the receiver's own IP only for a direct 1-to-1 sanity test "
                               "with no attacker present.")
     parser.add_argument("--target-port", type=int, default=config.PORT_SENDER_TO_MITM)
+    parser.add_argument("--receiver-fingerprint", default=None,
+                         help="REQUIRED in secure mode: SHA-256 fingerprint of the receiver's RSA "
+                              "public key (64 hex chars, colons optional), printed by the receiver "
+                              "at startup. Compare it over a channel the MITM cannot alter.")
     args = parser.parse_args()
 
     os.makedirs("logs", exist_ok=True)
-    run(args.mode, args.target_ip, args.target_port)
+    run(args.mode, args.target_ip, args.target_port, args.receiver_fingerprint)

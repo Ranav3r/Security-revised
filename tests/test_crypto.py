@@ -378,7 +378,43 @@ class TestHandshakeValidation(unittest.TestCase):
             with self.subTest(case=name):
                 with self.assertRaises(crypto.ProtocolError):
                     crypto.unwrap_session_key(self.priv, wrapped)
-                    
+
+class TestReceiverFingerprintCheck(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+        cls.other = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+        cls.fp = crypto.public_key_fingerprint(cls.key)
+
+    def test_case_32_correct_fingerprint_passes(self):
+        colon = ":".join(self.fp[i:i + 2] for i in range(0, 64, 2))
+        for variant in (self.fp, self.fp.upper(), colon):
+            with self.subTest(variant=variant[:12]):
+                self.assertIsNone(crypto.check_receiver_fingerprint(self.key, variant))
+
+    def test_case_33_missing_fingerprint_raises(self):
+        for missing in (None, "", "   "):
+            with self.subTest(value=missing):
+                with self.assertRaises(ValueError) as cm:
+                    crypto.check_receiver_fingerprint(self.key, missing)
+                self.assertIn("required", str(cm.exception))
+
+    def test_case_34_malformed_fingerprint_raises(self):
+        for bad in ("abc", self.fp[:-1], self.fp + "0", "z" * 64):
+            with self.subTest(bad=bad[:12]):
+                with self.assertRaises(ValueError) as cm:
+                    crypto.check_receiver_fingerprint(self.key, bad)
+                self.assertIn("invalid", str(cm.exception))
+
+    def test_case_35_mismatched_fingerprint_raises(self):
+        flipped = ("0" if self.fp[0] != "0" else "1") + self.fp[1:]
+        for wrong in (crypto.public_key_fingerprint(self.other), flipped):
+            with self.subTest(wrong=wrong[:12]):
+                with self.assertRaises(ValueError) as cm:
+                    crypto.check_receiver_fingerprint(self.key, wrong)
+                self.assertIn("MISMATCH", str(cm.exception))
+                   
 class TestPerformance(unittest.TestCase):
 
     def test_case_11_aes_fast_enough_for_realtime_audio(self):

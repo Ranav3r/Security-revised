@@ -26,6 +26,16 @@ import config  # noqa: E402
 
 
 def run(mode: str, listen_port: int) -> None:
+    private_key = None
+    if mode == "secure":
+        # Load at startup so the fingerprint can be shown BEFORE any sender connects.
+        private_key_path = os.path.join(os.path.dirname(__file__), "..", config.RECEIVER_PRIVATE_KEY_PATH)
+        print(f"[RECEIVER] Loading MY RSA PRIVATE key from {private_key_path}")
+        private_key = crypto.rsa_load_private_key(private_key_path)
+        print("[RECEIVER] My RSA public key fingerprint (SHA-256):")
+        print(f"[RECEIVER]   {crypto.public_key_fingerprint(private_key.public_key())}")
+        print("[RECEIVER] Give this to the sender as --receiver-fingerprint.")
+
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("0.0.0.0", listen_port))
@@ -55,9 +65,6 @@ def run(mode: str, listen_port: int) -> None:
             if mode != "secure":
                 raise crypto.ProtocolError(
                     "mode mismatch: sender used SECURE but this receiver is --mode weak")
-            private_key_path = os.path.join(os.path.dirname(__file__), "..", config.RECEIVER_PRIVATE_KEY_PATH)
-            print(f"[RECEIVER] Loading MY RSA PRIVATE key from {private_key_path}")
-            private_key = crypto.rsa_load_private_key(private_key_path)
             wrapped_key = crypto.recv_wrapped_key(conn, private_key.key_size // 8)
             aes_key = crypto.unwrap_session_key(private_key, wrapped_key)
             print("[RECEIVER] Unwrapped the AES session key with my RSA private key.")
