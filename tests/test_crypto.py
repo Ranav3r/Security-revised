@@ -18,6 +18,9 @@ import sys
 import tempfile
 import time
 import unittest
+import hashlib
+import struct
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "common"))
 import crypto_utils as crypto  # noqa: E402
@@ -131,24 +134,154 @@ class TestRSAKeyExchange(unittest.TestCase):
         os.remove(pub_path)
 
 
+class FakeSocket:
+    """Minimal socket stand-in: recv() serves bytes from a buffer, optionally
+    in small pieces to exercise partial-read handling."""
+
+    def __init__(self, data: bytes, max_read: int | None = None):
+        self._buf = data
+        self._max_read = max_read
+
+    def recv(self, n: int) -> bytes:
+        if self._max_read is not None:
+            n = min(n, self._max_read)
+        chunk, self._buf = self._buf[:n], self._buf[n:]
+        return chunk
+
+
 class TestPacketFraming(unittest.TestCase):
 
     def test_case_10_pack_unpack_roundtrip(self):
-        """pack_packet / unpack_packet must be exact inverses (this is
-        the wire format used over the real TCP sockets)."""
+        """pack_packet / unpack_packet must be exact inverses, and the
+        4-byte prefix must equal the length of everything after it."""
+        seq = 42
         nonce = os.urandom(16)
         tag = os.urandom(32)
         ciphertext = os.urandom(4096)
-        packet = crypto.pack_packet(nonce, tag, ciphertext)
+        packet = crypto.pack_packet(seq, nonce, tag, ciphertext)
 
-        # Simulate what recv_packet does: strip the 4-byte length header.
-        body = packet[4:]
-        got_nonce, got_tag, got_ciphertext = crypto.unpack_packet(body)
+        (length,) = struct.unpack("!I", packet[:4])
+        self.assertEqual(length, len(packet) - 4)
+        self.assertEqual(length, 16 + 8 + 32 + 4096)
 
-        self.assertEqual(nonce, got_nonce)
-        self.assertEqual(tag, got_tag)
-        self.assertEqual(ciphertext, got_ciphertext)
+        got = crypto.unpack_packet(packet[4:])
+        self.assertEqual((seq, nonce, tag, ciphertext), got)
 
+    def test_case_12_field_layout_and_big_endian_seq(self):
+        """Layout is nonce | seq (8B big-endian) | tag | ciphertext."""
+        nonce, tag, ciphertext = os.urandom(16), os.urandom(32), os.urandom(64)
+        body = crypto.pack_packet(0x0102030405060708, nonce, tag, ciphertext)[4:]
+        self.assertEqual(body[:16], nonce)
+        self.assertEqual(body[16:24], bytes([1, 2, 3, 4, 5, 6, 7, 8]))
+        self.assertEqual(body[24:56], tag)
+        self.assertEqual(body[56:], ciphertext)
+
+    def test_case_13_pack_rejects_invalid_fields(self):
+        nonce, tag, ct = os.urandom(16), os.urandom(32), os.urandom(64)
+        with self.assertRaises(ValueError):
+            crypto.pack_packet(1, os.urandom(15), tag, ct)
+        with self.assertRaises(ValueError):
+            crypto.pack_packet(1, nonce, os.urandom(31), ct)
+        with self.assertRaises(ValueError):
+            crypto.pack_packet(-1, nonce, tag, ct)
+        with self.assertRaises(ValueError):
+            crypto.pack_packet(2**64, nonce, tag, ct)
+        with self.assertRaises(ValueError):  # body would exceed the cap
+            crypto.pack_packet(1, nonce, tag, os.urandom(crypto.MAX_PACKET_BODY))
+
+    def test_case_14_unpack_enforces_body_bounds(self):
+        with self.assertRaises(crypto.ProtocolError):
+            crypto.unpack_packet(b"\x00" * (crypto.PACKET_OVERHEAD - 1))
+        with self.assertRaises(crypto.ProtocolError):
+            crypto.unpack_packet(b"\x00" * (crypto.MAX_PACKET_BODY + 1))
+        # Boundaries themselves are accepted.
+        crypto.unpack_packet(b"\x00" * crypto.PACKET_OVERHEAD)
+        crypto.unpack_packet(b"\x00" * crypto.MAX_PACKET_BODY)
+
+    def test_case_15_recv_packet_rejects_bad_length_before_reading_body(self):
+        """Only the 4-byte header is available. A ProtocolError (not the
+        'socket closed' ConnectionError) proves the length was rejected
+        without attempting to read the body."""
+        for bad in (0, crypto.PACKET_OVERHEAD - 1,
+                    crypto.MAX_PACKET_BODY + 1, 0xFFFFFFFF):
+            with self.subTest(length=bad):
+                sock = FakeSocket(struct.pack("!I", bad))
+                with self.assertRaises(crypto.ProtocolError):
+                    crypto.recv_packet(sock)
+
+    def test_case_16_recv_packet_handles_partial_reads_and_max_size(self):
+        nonce, tag, ct = os.urandom(16), os.urandom(32), os.urandom(4096)
+        packet = crypto.pack_packet(7, nonce, tag, ct)
+        body = crypto.recv_packet(FakeSocket(packet, max_read=5))
+        self.assertEqual(crypto.unpack_packet(body), (7, nonce, tag, ct))
+
+        max_body = os.urandom(crypto.MAX_PACKET_BODY)
+        packet = struct.pack("!I", len(max_body)) + max_body
+        self.assertEqual(crypto.recv_packet(FakeSocket(packet)), max_body)
+
+
+class TestPacketAuthentication(unittest.TestCase):
+
+    def test_case_17_tag_covers_seq_nonce_and_ciphertext(self):
+        """The tag must bind seq, nonce AND ciphertext: changing any one fails."""
+        key = crypto.generate_aes_key()
+        seq, nonce, ct = 5, os.urandom(16), os.urandom(4096)
+        tag = crypto.packet_tag(key, seq, nonce, ct)
+
+        # Pins the exact construction: HMAC(key, seq || nonce || ciphertext).
+        self.assertEqual(tag, crypto.hmac_tag(key, struct.pack("!Q", seq) + nonce + ct))
+
+        self.assertTrue(crypto.packet_verify(key, seq, nonce, ct, tag))
+        self.assertFalse(crypto.packet_verify(key, seq + 1, nonce, ct, tag))
+        bad_nonce = bytes([nonce[0] ^ 1]) + nonce[1:]
+        self.assertFalse(crypto.packet_verify(key, seq, bad_nonce, ct, tag))
+        bad_ct = bytes([ct[0] ^ 1]) + ct[1:]
+        self.assertFalse(crypto.packet_verify(key, seq, nonce, bad_ct, tag))
+
+    def test_case_18_wrong_key_fails_packet_verify(self):
+        k1, k2 = crypto.generate_aes_key(), crypto.generate_aes_key()
+        nonce, ct = os.urandom(16), os.urandom(128)
+        tag = crypto.packet_tag(k1, 1, nonce, ct)
+        self.assertFalse(crypto.packet_verify(k2, 1, nonce, ct, tag))
+
+
+class TestFingerprint(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.key_a = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+        cls.key_b = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+
+    def test_case_19_fingerprint_is_sha256_of_der_spki(self):
+        from cryptography.hazmat.primitives import serialization
+        der = self.key_a.public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        fp = crypto.public_key_fingerprint(self.key_a)
+        self.assertEqual(fp, hashlib.sha256(der).hexdigest())
+        self.assertEqual(len(fp), 64)
+        self.assertEqual(fp, fp.lower())
+
+    def test_case_20_accepts_case_and_colon_formats(self):
+        fp = crypto.public_key_fingerprint(self.key_a)
+        colon = ":".join(fp[i:i + 2] for i in range(0, 64, 2))
+        for variant in (fp, fp.upper(), colon, colon.upper(), "  " + fp + "\n"):
+            with self.subTest(variant=variant[:12]):
+                self.assertTrue(crypto.fingerprint_matches(self.key_a, variant))
+
+    def test_case_21_other_key_or_altered_value_does_not_match(self):
+        fp_a = crypto.public_key_fingerprint(self.key_a)
+        self.assertFalse(crypto.fingerprint_matches(self.key_b, fp_a))
+        flipped = ("0" if fp_a[0] != "0" else "1") + fp_a[1:]
+        self.assertFalse(crypto.fingerprint_matches(self.key_a, flipped))
+
+    def test_case_22_malformed_fingerprint_raises(self):
+        fp = crypto.public_key_fingerprint(self.key_a)
+        for bad in ("", "abcd", fp[:-1], fp + "0", "z" * 64):
+            with self.subTest(bad=bad[:12]):
+                with self.assertRaises(ValueError):
+                    crypto.fingerprint_matches(self.key_a, bad)
 
 class TestPerformance(unittest.TestCase):
 

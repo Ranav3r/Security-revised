@@ -72,7 +72,7 @@ import os
 import hmac as _hmac_stdlib
 import hashlib
 import struct
-
+import re
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.hazmat.primitives import hashes, serialization
@@ -84,6 +84,11 @@ AES_KEY_SIZE = 32          # AES-256
 NONCE_SIZE = 16            # one AES block, used as the CTR nonce/IV
 HMAC_SIZE = 32             # SHA-256 digest size
 RSA_KEY_SIZE = 2048
+
+SEQ_SIZE = 8               # 8-byte big-endian unsigned packet sequence number
+MAX_SEQ = 2**64 - 1
+PACKET_OVERHEAD = NONCE_SIZE + SEQ_SIZE + HMAC_SIZE   # 56 bytes
+MAX_PACKET_BODY = 64 * 1024   # 64 KiB cap on the body (everything after the 4-byte length)
 
 # --------------------------------------------------------------------------
 # Layer 2: AES-256-CTR  (the MAIN, doctor-mandated technique)
@@ -194,21 +199,59 @@ def rsa_unwrap_key(private_key, wrapped_key: bytes) -> bytes:
 # --------------------------------------------------------------------------
 # Every audio packet sent on the socket has this layout:
 #
-#   [4 bytes: total length N] [16 bytes: nonce] [32 bytes: HMAC tag] [N-48 bytes: ciphertext]
+#   [4B length N][16B nonce][8B seq][32B HMAC tag][N-56 bytes ciphertext]
 #
-# Sending the length first lets the receiver read EXACTLY one packet at a
-# time over a TCP stream (TCP has no built-in message boundaries).
+#   - N counts everything AFTER the 4-byte length prefix.
+#   - seq is an 8-byte big-endian unsigned integer.
+#   - tag = HMAC-SHA256(key, seq || nonce || ciphertext)
+#   - PACKET_OVERHEAD <= N <= MAX_PACKET_BODY, enforced before any body
+#     bytes are read, so a peer cannot make us buffer gigabytes.
 
-def pack_packet(nonce: bytes, tag: bytes, ciphertext: bytes) -> bytes:
-    body = nonce + tag + ciphertext
+
+class ProtocolError(ConnectionError):
+    """The peer sent data that violates the wire protocol (bad length etc.).
+    Subclasses ConnectionError so existing session loops that catch
+    ConnectionError end the session on it."""
+
+
+def _seq_bytes(seq: int) -> bytes:
+    if not isinstance(seq, int) or not 0 <= seq <= MAX_SEQ:
+        raise ValueError(f"seq must be an integer in [0, 2**64-1], got {seq!r}")
+    return struct.pack("!Q", seq)
+
+
+def packet_tag(key: bytes, seq: int, nonce: bytes, ciphertext: bytes) -> bytes:
+    """HMAC-SHA256 over seq || nonce || ciphertext."""
+    return hmac_tag(key, _seq_bytes(seq) + nonce + ciphertext)
+
+
+def packet_verify(key: bytes, seq: int, nonce: bytes, ciphertext: bytes, tag: bytes) -> bool:
+    """Constant-time check of a tag made by packet_tag."""
+    return hmac_verify(key, _seq_bytes(seq) + nonce + ciphertext, tag)
+
+
+def pack_packet(seq: int, nonce: bytes, tag: bytes, ciphertext: bytes) -> bytes:
+    if len(nonce) != NONCE_SIZE:
+        raise ValueError(f"nonce must be {NONCE_SIZE} bytes")
+    if len(tag) != HMAC_SIZE:
+        raise ValueError(f"tag must be {HMAC_SIZE} bytes")
+    body = nonce + _seq_bytes(seq) + tag + ciphertext
+    if len(body) > MAX_PACKET_BODY:
+        raise ValueError(f"packet body {len(body)} exceeds MAX_PACKET_BODY")
     return struct.pack("!I", len(body)) + body
 
 
-def unpack_packet(body: bytes) -> tuple[bytes, bytes, bytes]:
+def unpack_packet(body: bytes) -> tuple[int, bytes, bytes, bytes]:
+    """Split a packet body into (seq, nonce, tag, ciphertext).
+    Raises ProtocolError if the body size is outside the allowed bounds."""
+    if not PACKET_OVERHEAD <= len(body) <= MAX_PACKET_BODY:
+        raise ProtocolError(f"packet body length {len(body)} outside "
+                            f"[{PACKET_OVERHEAD}, {MAX_PACKET_BODY}]")
     nonce = body[:NONCE_SIZE]
-    tag = body[NONCE_SIZE:NONCE_SIZE + HMAC_SIZE]
-    ciphertext = body[NONCE_SIZE + HMAC_SIZE:]
-    return nonce, tag, ciphertext
+    (seq,) = struct.unpack("!Q", body[NONCE_SIZE:NONCE_SIZE + SEQ_SIZE])
+    tag = body[NONCE_SIZE + SEQ_SIZE:PACKET_OVERHEAD]
+    ciphertext = body[PACKET_OVERHEAD:]
+    return seq, nonce, tag, ciphertext
 
 
 def recv_exact(sock, n: int) -> bytes:
@@ -223,7 +266,43 @@ def recv_exact(sock, n: int) -> bytes:
 
 
 def recv_packet(sock) -> bytes:
-    """Read one full length-prefixed packet body from a TCP socket."""
+    """Read one full length-prefixed packet body from a TCP socket.
+    The length is validated BEFORE reading the body."""
     header = recv_exact(sock, 4)
     (length,) = struct.unpack("!I", header)
+    if not PACKET_OVERHEAD <= length <= MAX_PACKET_BODY:
+        raise ProtocolError(f"declared packet length {length} outside "
+                            f"[{PACKET_OVERHEAD}, {MAX_PACKET_BODY}]")
     return recv_exact(sock, length)
+
+
+# --------------------------------------------------------------------------
+# Public-key fingerprint (sender authenticates the receiver's RSA key)
+# --------------------------------------------------------------------------
+_FINGERPRINT_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def public_key_fingerprint(public_key) -> str:
+    """SHA-256 over the DER SubjectPublicKeyInfo encoding, as 64 lowercase hex chars."""
+    der = public_key.public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return hashlib.sha256(der).hexdigest()
+
+
+def normalize_fingerprint(text: str) -> str:
+    """Accept upper/lower case hex with optional colons; return 64 lowercase hex chars.
+    Raises ValueError if the result is not exactly 64 hex characters."""
+    cleaned = text.strip().replace(":", "").lower()
+    if not _FINGERPRINT_RE.fullmatch(cleaned):
+        raise ValueError("fingerprint must be 64 hex characters (SHA-256), colons optional")
+    return cleaned
+
+
+def fingerprint_matches(public_key, expected: str) -> bool:
+    """Constant-time comparison of a key's fingerprint with a user-supplied one.
+    Raises ValueError if `expected` is malformed."""
+    actual = public_key_fingerprint(public_key)
+    wanted = normalize_fingerprint(expected)
+    return _hmac_stdlib.compare_digest(actual.encode("ascii"), wanted.encode("ascii"))
