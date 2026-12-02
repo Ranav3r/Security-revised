@@ -30,7 +30,12 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "common"))
 import crypto_utils as crypto  # noqa: E402
 
+import importlib.util
+import types
+from unittest import mock
+
 HOST = "127.0.0.1"
+MITM_PATH = os.path.join(os.path.dirname(__file__), "..", "mitm", "mitm.py")  # production mitm.py
 PORT_A = 15001  # sender -> mitm
 PORT_B = 15002  # mitm -> receiver
 
@@ -172,6 +177,46 @@ def fake_receiver(mode: str, listen_port: int, result_holder: dict, rsa_private_
     result_holder.update(received_plain=received_plain, rejected=rejected,
                          dropped=dropped, missing=missing,
                          last_accepted=last_accepted, protocol_error=protocol_error)
+
+class _AudioRecorder:
+    """Records what the PRODUCTION mitm.py hands to the (fake) speaker / wav writer."""
+    def __init__(self):
+        self.chunks = []
+        self.opened = False
+        self.closed = False
+        self.path = None
+
+
+def _load_production_mitm(speaker_rec, writer_rec):
+    """Import the real mitm.py, with ONLY audio_io (PyAudio hardware) swapped for
+    recording fakes. All crypto, socket and relay logic is the production code."""
+    fake_audio_io = types.ModuleType("audio_io")
+
+    class FakeSpeakerStream:
+        def __init__(self):
+            speaker_rec.opened = True
+        def play_chunk(self, data):
+            speaker_rec.chunks.append(data)
+        def close(self):
+            speaker_rec.closed = True
+
+    class FakeWaveFileWriter:
+        def __init__(self, path):
+            writer_rec.opened = True
+            writer_rec.path = path
+        def write_chunk(self, data):
+            writer_rec.chunks.append(data)
+        def close(self):
+            writer_rec.closed = True
+
+    fake_audio_io.SpeakerStream = FakeSpeakerStream
+    fake_audio_io.WaveFileWriter = FakeWaveFileWriter
+
+    spec = importlib.util.spec_from_file_location("mitm_under_test", MITM_PATH)
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, {"audio_io": fake_audio_io}):
+        spec.loader.exec_module(module)
+    return module
 
 class TestFullPipeline(unittest.TestCase):
 
@@ -354,6 +399,46 @@ class TestFullPipeline(unittest.TestCase):
         self.assertEqual(result["rejected"], 1)
         self.assertEqual(result["dropped"], 0)
         self.assertEqual(result["last_accepted"], 2)
+
+    def test_case_K_production_passive_mitm_decrypts_and_plays_sender_audio(self):
+        """Run 1, against the REAL mitm.py: in weak mode the production passive
+        MITM must decrypt each packet itself, hand the recovered plaintext to its
+        speaker and its .wav writer, and still forward the packets unchanged.
+        Only the PyAudio hardware wrappers are faked; the test never calls
+        aes_decrypt itself."""
+        speaker_rec, writer_rec = _AudioRecorder(), _AudioRecorder()
+        mitm_mod = _load_production_mitm(speaker_rec, writer_rec)
+        # The production MITM takes its key from config.py; the fake sender uses STATIC_KEY.
+        self.assertEqual(mitm_mod.config.STATIC_DEMO_KEY, STATIC_KEY)
+
+        sent_holder, result, mitm_errors = {}, {}, []
+
+        def run_production_mitm():
+            try:
+                mitm_mod.run("passive", PORT_A + 110, HOST, PORT_B + 110)
+            except BaseException as e:   # surface failures instead of a silent thread death
+                mitm_errors.append(e)
+
+        t_mitm = threading.Thread(target=run_production_mitm)
+        t_recv = threading.Thread(target=fake_receiver, args=("weak", PORT_B + 110, result))
+        t_mitm.start(); time.sleep(0.1); t_recv.start(); time.sleep(0.1)
+        fake_sender("weak", PORT_A + 110, sent_holder)
+        t_mitm.join(timeout=5); t_recv.join(timeout=5)
+
+        self.assertFalse(t_mitm.is_alive(), "production MITM did not finish")
+        self.assertEqual(mitm_errors, [])
+
+        # What the attacker would HEAR and SAVE is the sender's exact audio.
+        self.assertTrue(speaker_rec.opened)
+        self.assertTrue(writer_rec.opened)
+        self.assertEqual(len(speaker_rec.chunks), N_CHUNKS)
+        self.assertEqual(speaker_rec.chunks, sent_holder["chunks_sent"])
+        self.assertEqual(writer_rec.chunks, sent_holder["chunks_sent"])
+        self.assertTrue(speaker_rec.closed and writer_rec.closed)   # cleaned up
+
+        # And the eavesdropping stays invisible: the receiver is unaffected.
+        self.assertEqual(result["rejected"], 0)
+        self.assertEqual(result["received_plain"], sent_holder["chunks_sent"])
 
 
 if __name__ == "__main__":
