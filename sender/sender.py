@@ -72,9 +72,10 @@ def run(mode: str, target_ip: str, target_port: int) -> None:
             raw_chunk = mic.read_chunk()
             writer.write_chunk(raw_chunk)  # keep an unencrypted copy for comparison later
 
+            seq = chunk_count + 1  # per-session sequence number, starts at 1
             nonce, ciphertext = crypto.aes_encrypt(aes_key, raw_chunk)
-            tag = crypto.hmac_tag(aes_key, ciphertext)
-            packet = crypto.pack_packet(nonce, tag, ciphertext)
+            tag = crypto.packet_tag(aes_key, seq, nonce, ciphertext)
+            packet = crypto.pack_packet(seq, nonce, tag, ciphertext)
             sock.sendall(packet)
 
             chunk_count += 1

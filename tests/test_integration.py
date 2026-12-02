@@ -39,7 +39,8 @@ N_CHUNKS = 10
 CHUNK_BYTES = 4096
 
 
-def fake_sender(mode: str, port: int, received_key_holder: dict, wrapped_key_for_secure=None):
+def fake_sender(mode: str, port: int, received_key_holder: dict,
+                wrapped_key_for_secure=None, seqs=None):
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.connect((HOST, port))
 
@@ -52,13 +53,16 @@ def fake_sender(mode: str, port: int, received_key_holder: dict, wrapped_key_for
         sock.sendall(len(wrapped_key_for_secure).to_bytes(4, "big"))
         sock.sendall(wrapped_key_for_secure)
 
+    if seqs is None:
+        seqs = range(1, N_CHUNKS + 1)   # normal session: 1, 2, 3, ...
+
     chunks_sent = []
-    for i in range(N_CHUNKS):
+    for i, seq in enumerate(seqs):
         chunk = bytes([i % 256]) * CHUNK_BYTES  # deterministic "audio"
         chunks_sent.append(chunk)
         nonce, ct = crypto.aes_encrypt(aes_key, chunk)
-        tag = crypto.hmac_tag(aes_key, ct)
-        sock.sendall(crypto.pack_packet(nonce, tag, ct))
+        tag = crypto.packet_tag(aes_key, seq, nonce, ct)
+        sock.sendall(crypto.pack_packet(seq, nonce, tag, ct))
     sock.close()
     received_key_holder["chunks_sent"] = chunks_sent
 
@@ -93,23 +97,31 @@ def mitm_relay(attack: str, listen_port: int, forward_port: int, rsa_private_key
             body = crypto.recv_packet(sender_sock)
         except ConnectionError:
             break
-        nonce, tag, ct = crypto.unpack_packet(body)
+        seq, nonce, tag, ct = crypto.unpack_packet(body)
 
         if attack == "none":
-            out_sock.sendall(crypto.pack_packet(nonce, tag, ct))
+            out_sock.sendall(crypto.pack_packet(seq, nonce, tag, ct))
         elif attack == "passive":
-            out_sock.sendall(crypto.pack_packet(nonce, tag, ct))  # unchanged
+            out_sock.sendall(crypto.pack_packet(seq, nonce, tag, ct))  # unchanged
         elif attack == "active":
             if aes_key is not None:
                 plain = crypto.aes_decrypt(aes_key, nonce, ct)
                 forged = b"\x00" * len(plain)  # mute = tamper
                 new_nonce, new_ct = crypto.aes_encrypt(aes_key, forged)
-                new_tag = crypto.hmac_tag(aes_key, new_ct)
-                out_sock.sendall(crypto.pack_packet(new_nonce, new_tag, new_ct))
+                # Reuse the incoming seq, or the receiver's replay check drops it.
+                new_tag = crypto.packet_tag(aes_key, seq, new_nonce, new_ct)
+                out_sock.sendall(crypto.pack_packet(seq, new_nonce, new_tag, new_ct))
             else:
                 corrupted = bytearray(ct)
                 corrupted[0] ^= 0xFF
-                out_sock.sendall(crypto.pack_packet(nonce, tag, bytes(corrupted)))
+                out_sock.sendall(crypto.pack_packet(seq, nonce, tag, bytes(corrupted)))
+        elif attack == "tamper_seq":
+            # Change seq WITHOUT re-signing: the tag must no longer verify.
+            out_sock.sendall(crypto.pack_packet(seq + 1000, nonce, tag, ct))
+        elif attack == "tamper_nonce":
+            # Change the nonce WITHOUT re-signing: the tag must no longer verify.
+            bad_nonce = bytes([nonce[0] ^ 1]) + nonce[1:]
+            out_sock.sendall(crypto.pack_packet(seq, bad_nonce, tag, ct))
 
     sender_sock.close()
     out_sock.close()
@@ -133,21 +145,33 @@ def fake_receiver(mode: str, listen_port: int, result_holder: dict, rsa_private_
         aes_key = crypto.rsa_unwrap_key(rsa_private_key, wrapped)
 
     received_plain = []
-    rejected = 0
-    for _ in range(N_CHUNKS):
-        body = crypto.recv_packet(conn)
-        nonce, tag, ct = crypto.unpack_packet(body)
-        if crypto.hmac_verify(aes_key, ct, tag):
-            received_plain.append(crypto.aes_decrypt(aes_key, nonce, ct))
-        else:
+    rejected = dropped = missing = last_accepted = 0
+    protocol_error = False
+    while True:  # read until the peer closes the connection
+        try:
+            body = crypto.recv_packet(conn)
+            seq, nonce, tag, ct = crypto.unpack_packet(body)
+        except crypto.ProtocolError:
+            protocol_error = True
+            break
+        except ConnectionError:
+            break
+
+        if not crypto.packet_verify(aes_key, seq, nonce, ct, tag):
             rejected += 1
-            received_plain.append(None)  # tampering detected, chunk rejected
+            received_plain.append(None)   # tampering detected; seq state untouched
+        elif seq <= last_accepted:
+            dropped += 1                  # duplicate / out-of-order; state untouched
+        else:
+            missing += seq - last_accepted - 1
+            last_accepted = seq           # updated only after the tag verified
+            received_plain.append(crypto.aes_decrypt(aes_key, nonce, ct))
 
     conn.close()
     listener.close()
-    result_holder["received_plain"] = received_plain
-    result_holder["rejected"] = rejected
-
+    result_holder.update(received_plain=received_plain, rejected=rejected,
+                         dropped=dropped, missing=missing,
+                         last_accepted=last_accepted, protocol_error=protocol_error)
 
 class TestFullPipeline(unittest.TestCase):
 
@@ -255,6 +279,81 @@ class TestFullPipeline(unittest.TestCase):
 
         self.assertEqual(result["rejected"], N_CHUNKS)  # every chunk flagged as tampered
         os.remove(priv_path); os.remove(pub_path)
+
+    def _run_weak(self, attack, offset, seqs=None):
+        sent_holder, result = {}, {}
+        t_mitm = threading.Thread(target=mitm_relay,
+                                  args=(attack, PORT_A + offset, PORT_B + offset))
+        t_recv = threading.Thread(target=fake_receiver,
+                                  args=("weak", PORT_B + offset, result))
+        t_mitm.start(); time.sleep(0.1); t_recv.start(); time.sleep(0.1)
+        fake_sender("weak", PORT_A + offset, sent_holder, seqs=seqs)
+        t_mitm.join(timeout=5); t_recv.join(timeout=5)
+        return sent_holder["chunks_sent"], result
+
+    def test_case_F_duplicate_sequence_is_dropped(self):
+        """seq 2 arrives twice: the second copy is authentic but must be dropped."""
+        sent, result = self._run_weak("none", 50, seqs=[1, 2, 2, 3])
+        self.assertEqual(result["dropped"], 1)
+        self.assertEqual(result["rejected"], 0)
+        self.assertEqual(result["received_plain"], [sent[0], sent[1], sent[3]])
+        self.assertEqual(result["last_accepted"], 3)
+
+    def test_case_G_out_of_order_packet_is_dropped_and_gap_counted(self):
+        """seq arrives as 1,3,2,4: seq 2 is late and dropped; the 1->3 jump is a gap of 1."""
+        sent, result = self._run_weak("none", 60, seqs=[1, 3, 2, 4])
+        self.assertEqual(result["dropped"], 1)
+        self.assertEqual(result["missing"], 1)
+        self.assertEqual(result["received_plain"], [sent[0], sent[1], sent[3]])
+        self.assertEqual(result["last_accepted"], 4)
+
+    def test_case_H_gaps_are_allowed_and_counted(self):
+        """seq 1,2,5,6: packets 3 and 4 never arrived. All received packets are accepted."""
+        sent, result = self._run_weak("none", 70, seqs=[1, 2, 5, 6])
+        self.assertEqual(result["missing"], 2)
+        self.assertEqual(result["dropped"], 0)
+        self.assertEqual(result["rejected"], 0)
+        self.assertEqual(result["received_plain"], sent)
+
+    def test_case_I_tampered_seq_or_nonce_is_rejected(self):
+        """The HMAC covers seq and nonce: changing either without re-signing fails."""
+        for attack, offset in (("tamper_seq", 80), ("tamper_nonce", 90)):
+            with self.subTest(attack=attack):
+                sent, result = self._run_weak(attack, offset)
+                self.assertEqual(result["rejected"], N_CHUNKS)
+                self.assertEqual(result["received_plain"], [None] * N_CHUNKS)
+                self.assertEqual(result["last_accepted"], 0)
+
+    def test_case_J_bad_tag_does_not_advance_sequence_state(self):
+        """A forged packet with a huge seq but a bad tag must not make the receiver
+        reject the genuine packet that follows."""
+        port = PORT_B + 100
+        result = {}
+        t_recv = threading.Thread(target=fake_receiver, args=("weak", port, result))
+        t_recv.start(); time.sleep(0.1)
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.connect((HOST, port))
+        sock.sendall(b"WEAK")
+
+        def send(seq, chunk, bad_tag=False):
+            nonce, ct = crypto.aes_encrypt(STATIC_KEY, chunk)
+            tag = crypto.packet_tag(STATIC_KEY, seq, nonce, ct)
+            if bad_tag:
+                tag = bytes([tag[0] ^ 1]) + tag[1:]
+            sock.sendall(crypto.pack_packet(seq, nonce, tag, ct))
+
+        c1, c2 = b"\x01" * CHUNK_BYTES, b"\x02" * CHUNK_BYTES
+        send(1, c1)
+        send(100, b"\x09" * CHUNK_BYTES, bad_tag=True)
+        send(2, c2)
+        sock.close()
+        t_recv.join(timeout=5)
+
+        self.assertEqual(result["received_plain"], [c1, None, c2])
+        self.assertEqual(result["rejected"], 1)
+        self.assertEqual(result["dropped"], 0)
+        self.assertEqual(result["last_accepted"], 2)
 
 
 if __name__ == "__main__":

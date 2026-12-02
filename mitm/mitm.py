@@ -193,11 +193,11 @@ def run(attack: str, listen_port: int, receiver_ip: str, receiver_port: int,
     try:
         while True:
             body = crypto.recv_packet(sender_sock)
-            nonce, tag, ciphertext = crypto.unpack_packet(body)
+            seq, nonce, tag, ciphertext = crypto.unpack_packet(body)
 
             if attack == "none":
                 # Pure pass-through relay, no attack at all (sanity check).
-                receiver_sock.sendall(crypto.pack_packet(nonce, tag, ciphertext))
+                receiver_sock.sendall(crypto.pack_packet(seq, nonce, tag, ciphertext))
 
             elif attack == "passive":
                 # Eavesdrop (if possible) but forward byte-for-byte unchanged.
@@ -205,16 +205,18 @@ def run(attack: str, listen_port: int, receiver_ip: str, receiver_port: int,
                     plain = crypto.aes_decrypt(aes_key, nonce, ciphertext)
                     speaker.play_chunk(plain)
                     writer.write_chunk(plain)
-                receiver_sock.sendall(crypto.pack_packet(nonce, tag, ciphertext))
+                receiver_sock.sendall(crypto.pack_packet(seq, nonce, tag, ciphertext))
 
             elif attack == "active":
                 if can_decrypt:
                     # Full active attack: decrypt, alter, re-encrypt, re-sign.
+                    # The incoming seq is REUSED, otherwise the receiver's
+                    # replay check would drop the forged packet.
                     plain = crypto.aes_decrypt(aes_key, nonce, ciphertext)
                     forged_plain = tamper(plain)
                     new_nonce, new_ciphertext = crypto.aes_encrypt(aes_key, forged_plain)
-                    new_tag = crypto.hmac_tag(aes_key, new_ciphertext)
-                    receiver_sock.sendall(crypto.pack_packet(new_nonce, new_tag, new_ciphertext))
+                    new_tag = crypto.packet_tag(aes_key, seq, new_nonce, new_ciphertext)
+                    receiver_sock.sendall(crypto.pack_packet(seq, new_nonce, new_tag, new_ciphertext))
                 else:
                     # Blind tampering: flip some ciphertext bytes without
                     # understanding them. The receiver's HMAC check (secure
@@ -223,7 +225,7 @@ def run(attack: str, listen_port: int, receiver_ip: str, receiver_port: int,
                     corrupted = bytearray(ciphertext)
                     for i in range(0, len(corrupted), 97):
                         corrupted[i] ^= 0xFF
-                    receiver_sock.sendall(crypto.pack_packet(nonce, tag, bytes(corrupted)))
+                    receiver_sock.sendall(crypto.pack_packet(seq, nonce, tag, bytes(corrupted)))
             elif attack == "voice_clone":
                 # Same idea as "active", but instead of muting/adding noise,
                 # substitute audio in the sender's OWN voice -- either read
@@ -233,8 +235,8 @@ def run(attack: str, listen_port: int, receiver_ip: str, receiver_port: int,
                 # re-encrypt/re-sign believably -- exactly like Run 2.
                 forged_plain = live_mic.read_chunk() if live_mic else fake_player.next_chunk()
                 new_nonce, new_ciphertext = crypto.aes_encrypt(aes_key, forged_plain)
-                new_tag = crypto.hmac_tag(aes_key, new_ciphertext)
-                receiver_sock.sendall(crypto.pack_packet(new_nonce, new_tag, new_ciphertext))
+                new_tag = crypto.packet_tag(aes_key, seq, new_nonce, new_ciphertext)
+                receiver_sock.sendall(crypto.pack_packet(seq, new_nonce, new_tag, new_ciphertext))
             else:
                 raise ValueError("attack must be none / passive / active / voice_clone")
 
@@ -242,7 +244,7 @@ def run(attack: str, listen_port: int, receiver_ip: str, receiver_port: int,
             if packet_count % 50 == 0:
                 print(f"[MITM] Relayed {packet_count} packets")
     except (KeyboardInterrupt, ConnectionError) as e:
-        print(f"\n[MITM] Stopping ({type(e).__name__}) ...")
+        print(f"\n[MITM] Stopping ({type(e).__name__}: {e}) ...")
     finally:
         if speaker:
             speaker.close()

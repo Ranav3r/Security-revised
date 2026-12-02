@@ -67,20 +67,34 @@ def run(mode: str, listen_port: int) -> None:
     print("[RECEIVER] Playing incoming audio. Press Ctrl+C to stop.")
 
     packet_count = 0
-    rejected_count = 0
+    rejected_count = 0   # bad HMAC tag
+    dropped_count = 0    # valid tag, but duplicate / out-of-order seq
+    missing_count = 0    # packets skipped by gaps in seq
+    last_accepted = 0    # sender starts at 1
     try:
         while True:
             body = crypto.recv_packet(conn)
-            nonce, tag, ciphertext = crypto.unpack_packet(body)
+            seq, nonce, tag, ciphertext = crypto.unpack_packet(body)
 
-            if not crypto.hmac_verify(aes_key, ciphertext, tag):
+            if not crypto.packet_verify(aes_key, seq, nonce, ciphertext, tag):
+                # Bad tag: do NOT touch sequence state.
                 rejected_count += 1
                 print(f"[RECEIVER] !! INTEGRITY CHECK FAILED on packet {packet_count} "
-                      f"-- chunk was modified in transit. Rejecting it "
+                      f"(claimed seq {seq}) -- chunk was modified in transit. Rejecting it "
                       f"(playing silence instead of corrupted audio).")
-                # Play silence instead of trusting corrupted data.
                 plain = b"\x00" * (len(ciphertext))
+            elif seq <= last_accepted:
+                # Authentic but duplicate or out-of-order: drop silently, no state change.
+                dropped_count += 1
+                print(f"[RECEIVER] !! Dropped seq {seq} (last accepted {last_accepted}): "
+                      f"duplicate or out-of-order packet.")
+                continue
             else:
+                if seq > last_accepted + 1:
+                    gap = seq - last_accepted - 1
+                    missing_count += gap
+                    print(f"[RECEIVER] Gap: {gap} packet(s) missing before seq {seq}.")
+                last_accepted = seq   # updated only AFTER the tag verified
                 plain = crypto.aes_decrypt(aes_key, nonce, ciphertext)
 
             speaker.play_chunk(plain)
@@ -90,16 +104,17 @@ def run(mode: str, listen_port: int) -> None:
             if packet_count % 50 == 0:
                 seconds = packet_count * audio_io.CHUNK / audio_io.RATE
                 print(f"[RECEIVER] Received {packet_count} chunks (~{seconds:.1f}s), "
-                      f"{rejected_count} rejected so far")
+                      f"{rejected_count} rejected, {dropped_count} dropped so far")
     except (KeyboardInterrupt, ConnectionError) as e:
-        print(f"\n[RECEIVER] Stopping ({type(e).__name__}) ...")
+        print(f"\n[RECEIVER] Stopping ({type(e).__name__}: {e}) ...")
     finally:
         speaker.close()
         writer.close()
         conn.close()
         listener.close()
         print(f"[RECEIVER] Closed cleanly. Total packets: {packet_count}, "
-              f"rejected (tampered): {rejected_count}")
+              f"rejected (tampered): {rejected_count}, dropped (replay/reorder): {dropped_count}, "
+              f"missing (gaps): {missing_count}")
 
 
 if __name__ == "__main__":
