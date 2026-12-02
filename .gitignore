@@ -1,0 +1,8 @@
+.venv/
+voice_env311/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.pem
+logs/*.wav
+*.wav

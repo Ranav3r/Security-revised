@@ -1,0 +1,112 @@
+"""
+receiver.py  --  User B (the RECEIVER / "guest")
+===================================================
+Run on Laptop C (the real destination).
+
+Listens for an incoming connection (which, in the 3-laptop demo, actually
+comes from the MITM relay, not directly from the sender -- see mitm.py),
+establishes the AES session key the same way the sender did, then
+receives, verifies, decrypts and PLAYS every audio chunk in real time.
+
+Usage:
+    python receiver/receiver.py --mode weak      # Run 1 and Run 2
+    python receiver/receiver.py --mode secure    # Run 3
+
+Press Ctrl+C to stop.
+"""
+import argparse
+import os
+import socket
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "common"))
+import audio_io  # noqa: E402
+import crypto_utils as crypto  # noqa: E402
+import config  # noqa: E402
+
+
+def run(mode: str, listen_port: int) -> None:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("0.0.0.0", listen_port))
+    listener.listen(1)
+    listener.settimeout(1.0)
+    print(f"[RECEIVER] Mode = {mode.upper()}")
+    print(f"[RECEIVER] Waiting for a connection on port {listen_port} ...")
+    while True:
+        try:
+                conn, addr = listener.accept()
+                break
+        except TimeoutError:
+                continue
+        
+    print(f"[RECEIVER] Connected from {addr}")
+
+    # ---- Step 1: establish the AES session key --------------------------
+    mode_flag = crypto.recv_exact(conn, 4)
+    if mode_flag == b"WEAK":
+        if mode != "weak":
+            print("[RECEIVER] WARNING: sender used WEAK mode but --mode secure was requested.")
+        aes_key = config.STATIC_DEMO_KEY
+        print("[RECEIVER] Using STATIC pre-shared key (Run 1 / Run 2).")
+    elif mode_flag == b"SECR":
+        private_key_path = os.path.join(os.path.dirname(__file__), "..", config.RECEIVER_PRIVATE_KEY_PATH)
+        print(f"[RECEIVER] Loading MY RSA PRIVATE key from {private_key_path}")
+        private_key = crypto.rsa_load_private_key(private_key_path)
+        length_bytes = crypto.recv_exact(conn, 4)
+        wrapped_len = int.from_bytes(length_bytes, "big")
+        wrapped_key = crypto.recv_exact(conn, wrapped_len)
+        aes_key = crypto.rsa_unwrap_key(private_key, wrapped_key)
+        print("[RECEIVER] Unwrapped the AES session key with my RSA private key.")
+    else:
+        raise ValueError(f"Unknown mode flag: {mode_flag!r}")
+
+    # ---- Step 2: receive, verify, decrypt, play -------------------------
+    speaker = audio_io.SpeakerStream()
+    writer = audio_io.WaveFileWriter(f"logs/receiver_output_{mode}.wav")
+    print("[RECEIVER] Playing incoming audio. Press Ctrl+C to stop.")
+
+    packet_count = 0
+    rejected_count = 0
+    try:
+        while True:
+            body = crypto.recv_packet(conn)
+            nonce, tag, ciphertext = crypto.unpack_packet(body)
+
+            if not crypto.hmac_verify(aes_key, ciphertext, tag):
+                rejected_count += 1
+                print(f"[RECEIVER] !! INTEGRITY CHECK FAILED on packet {packet_count} "
+                      f"-- chunk was modified in transit. Rejecting it "
+                      f"(playing silence instead of corrupted audio).")
+                # Play silence instead of trusting corrupted data.
+                plain = b"\x00" * (len(ciphertext))
+            else:
+                plain = crypto.aes_decrypt(aes_key, nonce, ciphertext)
+
+            speaker.play_chunk(plain)
+            writer.write_chunk(plain)
+
+            packet_count += 1
+            if packet_count % 50 == 0:
+                seconds = packet_count * audio_io.CHUNK / audio_io.RATE
+                print(f"[RECEIVER] Received {packet_count} chunks (~{seconds:.1f}s), "
+                      f"{rejected_count} rejected so far")
+    except (KeyboardInterrupt, ConnectionError) as e:
+        print(f"\n[RECEIVER] Stopping ({type(e).__name__}) ...")
+    finally:
+        speaker.close()
+        writer.close()
+        conn.close()
+        listener.close()
+        print(f"[RECEIVER] Closed cleanly. Total packets: {packet_count}, "
+              f"rejected (tampered): {rejected_count}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="CS401 project - audio receiver")
+    parser.add_argument("--mode", choices=["weak", "secure"], default="weak")
+    parser.add_argument("--listen-port", type=int, default=config.PORT_MITM_TO_RECEIVER)
+    args = parser.parse_args()
+
+    os.makedirs("logs", exist_ok=True)
+    run(args.mode, args.listen_port)
