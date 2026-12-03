@@ -242,6 +242,17 @@ class ProjectGUI(tk.Tk):
         self.stop_btn.configure(state="disabled")
 
     def _run_command(self, cmd: list[str]):
+        # Insert "-u" right after the interpreter so the CHILD's stdout is
+        # unbuffered. sender.py/mitm.py/receiver.py print() without
+        # flush=True; that's fine when stdout is a real terminal (Python
+        # line-buffers a tty), but here stdout is a pipe, so CPython
+        # switches to full block buffering -- prints sit in a buffer
+        # until it fills or the process exits, which is why the log box
+        # can look dead even while the backend is working normally.
+        # bufsize=1 below only affects how the GUI reads the pipe; it
+        # can't force the child itself to flush sooner.
+        if len(cmd) > 1 and cmd[1] != "-u":
+            cmd = [cmd[0], "-u"] + cmd[1:]
         self._log("Running: " + " ".join(cmd) + "\n")
         popen_kwargs = {}
         if os.name == "nt":
