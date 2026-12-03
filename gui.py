@@ -43,6 +43,16 @@ class ProjectGUI(tk.Tk):
         self._build_widgets()
         self.after(100, self._drain_log_queue)
 
+        # Closing the window (the OS "X" button) is NOT the same as
+        # clicking Stop: Tkinter's default close behaviour only destroys
+        # the window, it does nothing to a subprocess.Popen child -- that
+        # child is a separate OS process and keeps running invisibly,
+        # with no window left to Stop it from. Without this handler, the
+        # Sender/MITM/Receiver backend can keep running (and keep
+        # sending/relaying/playing audio) after its GUI appears to be
+        # closed.
+        self.protocol("WM_DELETE_WINDOW", self._on_window_close)
+
     def _setup_style(self):
         """Cosmetic only -- no behaviour here. A cleaner ttk theme plus a
         bold label style used for the section headings below."""
@@ -238,8 +248,15 @@ class ProjectGUI(tk.Tk):
             self._log(line)
         proc.wait()
         self._log(f"\n[process exited with code {proc.returncode}]\n")
-        self.start_btn.configure(state="normal")
-        self.stop_btn.configure(state="disabled")
+        try:
+            self.start_btn.configure(state="normal")
+            self.stop_btn.configure(state="disabled")
+        except tk.TclError:
+            # The window-close handler can synchronously stop this same
+            # process and destroy() the window while this background
+            # thread is still unwinding its readline loop; the widgets
+            # are gone by then, which is fine since we're closing anyway.
+            pass
 
     def _run_command(self, cmd: list[str]):
         # Insert "-u" right after the interpreter so the CHILD's stdout is
@@ -373,6 +390,27 @@ class ProjectGUI(tk.Tk):
             proc.kill()
         except Exception as e:
             self._log(f"[GUI] Error during forced termination: {e}\n")
+
+    def _on_window_close(self):
+        proc = self.process
+        if not proc or proc.poll() is not None:
+            # Nothing running -- close exactly like before, no prompt.
+            self.destroy()
+            return
+
+        if not messagebox.askyesno(
+            "Stop the running process before closing?",
+            f"A backend process is still running (PID {proc.pid}).\n\n"
+            "Closing this window does NOT stop it by itself -- it is a "
+            "separate process and would keep running in the background "
+            "(still sending / relaying / playing audio) with no window "
+            "left to Stop it from.\n\n"
+            "Stop it now and close the window?"):
+            return  # Cancelled: leave the window open, process untouched.
+
+        self._log("\n[GUI] Window closing: stopping the running process first ...\n")
+        self._graceful_stop(proc)  # Synchronous here (we're closing anyway).
+        self.destroy()
 
     def run_unit_tests(self):
         self._run_command([sys.executable, "-m", "unittest", "tests/test_crypto.py", "-v"])
