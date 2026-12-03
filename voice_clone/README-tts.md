@@ -54,8 +54,16 @@ Only needed on whichever machine will run `synthesize.py`.
 ```
 python -m venv tts_env
 source tts_env/bin/activate        # Windows: tts_env\Scripts\activate
-pip install -r voice_clone/requirements-tts.txt
+pip install --no-deps -r voice_clone/requirements-tts.txt
 ```
+
+Use `--no-deps`. `requirements-tts.txt` is a fully-pinned dependency list
+(every package, including transitive dependencies, already pinned to an
+exact version) -- without `--no-deps`, pip's normal dependency resolver
+re-checks and can re-resolve those versions against each package's own
+declared constraints, which causes conflicts/errors on this stack. With
+`--no-deps`, pip installs exactly the pinned versions in the file with no
+re-resolution.
 
 `requirements-tts.txt` pins `coqui-tts==0.28.0` with CPU-only
 `torch`/`torchaudio` wheels (`--extra-index-url
