@@ -313,7 +313,7 @@ if __name__ == "__main__":
                               "Omit to auto-detect this machine's own /24.")
     args = parser.parse_args()
 
-        receiver_ip = args.receiver_ip
+    receiver_ip = args.receiver_ip
     if args.auto_discover_receiver:
         subnet = args.subnet or network_discovery.get_local_subnet()
         try:
