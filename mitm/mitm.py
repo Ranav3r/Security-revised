@@ -91,14 +91,33 @@ def run(attack: str, listen_port: int, receiver_ip: str, receiver_port: int,
     listener.listen(1)
     print(f"[MITM] Attack mode = {attack.upper()}")
     print(f"[MITM] Waiting for the sender to connect on port {listen_port} ...")
-    listener.settimeout(1.0)
+        listener.settimeout(1.0)
+    sender_sock = None
+    sender_addr = None
+    mode_flag = None
     try:
         while True:
             try:
-                sender_sock, sender_addr = listener.accept()
-                break
+                candidate_sock, candidate_addr = listener.accept()
             except socket.timeout:
                 continue
+            # A port-scan/discovery probe (e.g. network_discovery.py) connects
+            # and disconnects immediately without sending anything. Validate
+            # that this connection actually starts the handshake BEFORE we
+            # commit to it or open the onward connection to the receiver --
+            # otherwise a probe would consume our one-shot accept() and also
+            # cause a spurious, failing connection attempt to the receiver.
+            try:
+                candidate_sock.settimeout(5.0)
+                mode_flag = crypto.recv_exact(candidate_sock, 4)
+                candidate_sock.settimeout(None)
+            except (ConnectionError, socket.timeout) as e:
+                print(f"[MITM] Ignoring connection from {candidate_addr} that sent no data "
+                      f"(likely a port probe/scan, e.g. network discovery): {e}")
+                candidate_sock.close()
+                continue
+            sender_sock, sender_addr = candidate_sock, candidate_addr
+            break
     except KeyboardInterrupt:
         print("\n[MITM] Stopped by user (Ctrl+C).")
         listener.close()
@@ -113,7 +132,6 @@ def run(attack: str, listen_port: int, receiver_ip: str, receiver_port: int,
     print("[MITM] Connected to receiver. Relaying ...")
 
     # ---- Relay / inspect the key-exchange handshake ----------------------
-    mode_flag = crypto.recv_exact(sender_sock, 4)
     receiver_sock.sendall(mode_flag)
 
     aes_key = None  # the MITM only learns this in "weak" mode

@@ -27,6 +27,8 @@ import audio_io  # noqa: E402
 import crypto_utils as crypto  # noqa: E402
 import config  # noqa: E402
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import network_discovery  # noqa: E402
 
 def run(mode: str, target_ip: str, target_port: int, receiver_fingerprint: str | None = None) -> None:
     print(f"[SENDER] Mode = {mode.upper()}")
@@ -115,7 +117,32 @@ if __name__ == "__main__":
                          help="REQUIRED in secure mode: SHA-256 fingerprint of the receiver's RSA "
                               "public key (64 hex chars, colons optional), printed by the receiver "
                               "at startup. Compare it over a channel the MITM cannot alter.")
+    parser.add_argument("--auto-discover", action="store_true",
+                         help="Scan the local subnet for a host listening on --target-port "
+                              "instead of requiring --target-ip. Errors out cleanly if zero "
+                              "or multiple hosts are found.")
+    parser.add_argument("--subnet", default=None,
+                         help="CIDR subnet to scan when --auto-discover is used, e.g. "
+                              "192.168.100.0/24. Omit to auto-detect this machine's own /24.")
     args = parser.parse_args()
 
+    if args.auto_discover:
+        subnet = args.subnet or network_discovery.get_local_subnet()
+        try:
+            candidates = network_discovery.scan_subnet(subnet, args.target_port)
+        except ValueError as e:
+            raise SystemExit(f"[SENDER] ERROR: invalid subnet '{subnet}': {e}")
+        if not candidates:
+            raise SystemExit(f"[SENDER] ERROR: no host found listening on port "
+                              f"{args.target_port} in {subnet}. Use --target-ip instead.")
+        if len(candidates) > 1:
+            raise SystemExit(f"[SENDER] ERROR: multiple hosts found on port "
+                              f"{args.target_port}: {', '.join(candidates)}. "
+                              f"Re-run with --target-ip set explicitly.")
+        target_ip = candidates[0]
+        print(f"[SENDER] Auto-discovered target at {target_ip}:{args.target_port}")
+    else:
+        target_ip = args.target_ip
+
     os.makedirs("logs", exist_ok=True)
-    run(args.mode, args.target_ip, args.target_port, args.receiver_fingerprint)
+    run(args.mode, target_ip, args.target_port, args.receiver_fingerprint)
