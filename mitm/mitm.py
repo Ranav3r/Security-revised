@@ -91,7 +91,8 @@ def run(attack: str, listen_port: int, receiver_ip: str, receiver_port: int,
     listener.listen(1)
     print(f"[MITM] Attack mode = {attack.upper()}")
     print(f"[MITM] Waiting for the sender to connect on port {listen_port} ...")
-        listener.settimeout(1.0)
+    
+    listener.settimeout(1.0)
     sender_sock = None
     sender_addr = None
     mode_flag = None
