@@ -37,6 +37,7 @@ class ProjectGUI(tk.Tk):
 
         self.process = None
         self.log_queue: queue.Queue[str] = queue.Queue()
+        self._pyaudio_available = self._check_pyaudio()
 
         self._setup_style()
         self._build_widgets()
@@ -128,16 +129,11 @@ class ProjectGUI(tk.Tk):
                                               values=["live", "file"], state="readonly", width=12)
         self.voice_source_box.grid(row=0, column=3, sticky="w")
 
-        ttk.Label(attack_frame, text="Mic device index (live):").grid(row=1, column=0, sticky="w",
-                                                                       padx=(0, 6), pady=(8, 0))
-        self.mic_index_var = tk.StringVar(value="")
-        ttk.Entry(attack_frame, textvariable=self.mic_index_var, width=20).grid(row=1, column=1, pady=(8, 0))
-
-        ttk.Label(attack_frame, text="Clip .wav (file mode):").grid(row=1, column=2, sticky="w",
+        ttk.Label(attack_frame, text="Clip .wav (file mode):").grid(row=1, column=0, sticky="w",
                                                                      padx=(0, 6), pady=(8, 0))
         self.clip_path = tk.StringVar(value="logs/cloned.wav")
-        ttk.Entry(attack_frame, textvariable=self.clip_path, width=26).grid(row=1, column=3, sticky="we",
-                                                                             pady=(8, 0))
+        ttk.Entry(attack_frame, textvariable=self.clip_path, width=30).grid(row=1, column=1, columnspan=3,
+                                                                             sticky="we", pady=(8, 0))
 
         # -- Controls ------------------------------------------------------
         controls = ttk.Frame(outer, padding=(0, 12, 0, 6))
@@ -209,6 +205,21 @@ class ProjectGUI(tk.Tk):
     def _on_discover_toggle(self):
         self.ip_entry.configure(state="disabled" if self.auto_discover_var.get() else "normal")
 
+    @staticmethod
+    def _check_pyaudio() -> bool:
+        """sender.py, mitm.py and receiver.py all import common/audio_io.py
+        at module load, unconditionally, and audio_io.py requires PyAudio
+        -- regardless of role or mode. _run_command() always launches
+        those scripts with sys.executable (the SAME interpreter running
+        this GUI), so checking the import here is an accurate stand-in
+        for whether the subprocess will succeed, and lets us fail fast
+        with a clear message instead of a confusing subprocess crash."""
+        try:
+            import pyaudio  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
     # ------------------------------------------------------------------
     def _log(self, text: str):
         self.log_queue.put(text)
@@ -245,6 +256,26 @@ class ProjectGUI(tk.Tk):
 
     # ------------------------------------------------------------------
     def start(self):
+        if not self._pyaudio_available:
+            messagebox.showerror(
+                "PyAudio not found in this Python environment",
+                "This GUI is currently running under:\n\n"
+                f"  {sys.executable}\n\n"
+                "That environment doesn't have PyAudio installed. Sender, "
+                "MITM and Receiver all need it (they import it at startup "
+                "no matter which role or mode you pick), so Start would "
+                "launch and immediately crash.\n\n"
+                "If that path looks like it's inside 'tts_env': that's the "
+                "voice-clone/TTS environment (see requirements-tts.txt), "
+                "meant only for voice_clone/synthesize.py's offline clip "
+                "rendering. It is not the environment the GUI itself "
+                "should run under.\n\n"
+                "Close this GUI and relaunch it with the project's main "
+                "environment instead (the one with requirements.txt "
+                "installed), e.g.:\n"
+                "  path\\to\\main\\venv\\Scripts\\python.exe gui.py")
+            return
+
         role = self.role_var.get()
         mode = self.mode_var.get()
         ip = self.ip_var.get()
@@ -286,8 +317,11 @@ class ProjectGUI(tk.Tk):
                 cmd += ["--voice-source", voice_source]
                 if voice_source == "file":
                     cmd += ["--clip", self.clip_path.get()]
-                elif self.mic_index_var.get().strip():
-                    cmd += ["--mic-device-index", self.mic_index_var.get().strip()]
+                # No --mic-device-index control: that belongs to the live
+                # voice-changer + virtual-cable path (see README-tts.md),
+                # which isn't set up. If --voice-source live is picked
+                # anyway, mitm.py falls back to its own default (the
+                # system default input device).
         else:
             cmd = [py, "receiver/receiver.py", "--mode", mode, "--listen-port", port]
 
@@ -343,6 +377,14 @@ class ProjectGUI(tk.Tk):
     def list_audio_devices(self):
         """Run on the MITM laptop to find the virtual-cable device index for
         live voice-clone mode (voice_clone/devices.py)."""
+        if not self._pyaudio_available:
+            messagebox.showerror(
+                "PyAudio not found in this Python environment",
+                "voice_clone/devices.py needs PyAudio, which isn't installed "
+                f"under this interpreter:\n\n  {sys.executable}\n\n"
+                "Relaunch the GUI with the project's main environment "
+                "(the one with requirements.txt installed), not tts_env.")
+            return
         self._run_command([sys.executable, "voice_clone/devices.py"])
 
     def factor_rsa(self):
@@ -463,6 +505,14 @@ class ProjectGUI(tk.Tk):
 
     _GUIDE_TROUBLESHOOTING = (
         "PROBLEM -> LIKELY CAUSE\n\n"
+        "\"PyAudio is not installed on this machine\" right after Start\n"
+        "  -> The GUI itself was launched using the voice-clone/TTS\n"
+        "     environment's python (tts_env), which only has the\n"
+        "     Torch/Coqui-TTS packages, not PyAudio. Every role needs\n"
+        "     PyAudio. Close the GUI and relaunch it with the project's\n"
+        "     main environment instead -- the one requirements.txt was\n"
+        "     installed into. tts_env is only for running\n"
+        "     voice_clone/synthesize.py by hand to pre-render a clip.\n\n"
         "FileNotFoundError for receiver_public.pem on the sender\n"
         "  -> The public key was not copied into the sender's keys/ folder.\n\n"
         "Sender: \"receiver fingerprint MISMATCH\"\n"
