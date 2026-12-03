@@ -12,11 +12,11 @@ For use in an isolated lab only. See [Lab use only](#lab-use-only).
 Audio always travels **sender → MITM → receiver**. The sender connects to the MITM's
 address, and the MITM forwards everything to the real receiver.
 
-| Role | Program | Job |
-|---|---|---|
-| Sender | `sender/sender.py` | Captures the microphone, encrypts each chunk, sends it |
-| MITM | `mitm/mitm.py` | Relays traffic, optionally listening or altering it |
-| Receiver | `receiver/receiver.py` | Verifies, decrypts and plays the audio |
+| Role     | Program                | Job                                                    |
+| -------- | ---------------------- | ------------------------------------------------------ |
+| Sender   | `sender/sender.py`     | Captures the microphone, encrypts each chunk, sends it |
+| MITM     | `mitm/mitm.py`         | Relays traffic, optionally listening or altering it    |
+| Receiver | `receiver/receiver.py` | Verifies, decrypts and plays the audio                 |
 
 In our lab setup the sender connects to the MITM on port `12347`, and the MITM forwards
 to the receiver on port `12348`.
@@ -178,14 +178,14 @@ live three-computer test.
 
 ## Troubleshooting
 
-| Problem | Likely cause |
-|---|---|
-| `FileNotFoundError` for `receiver_public.pem` on the sender | The public key was not copied into the sender's `keys` folder |
-| Sender: `receiver fingerprint MISMATCH` | The fingerprint does not belong to the public key on the sender. Re-copy `receiver_public.pem` and copy the fingerprint printed by the receiver |
-| Sender: `a receiver fingerprint is required` | Add `--receiver-fingerprint "<64 hex characters>"` in secure mode |
-| Receiver: `mode mismatch` | Sender and receiver use different `--mode` values |
-| Receiver: `RSA unwrap failed` | The sender used a different public key than the receiver's private key |
-| Sender cannot connect | Check the IPs and ports in `common/config.py`, and that the receiver and MITM started first |
+| Problem                                                     | Likely cause                                                                                                                                    |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FileNotFoundError` for `receiver_public.pem` on the sender | The public key was not copied into the sender's `keys` folder                                                                                   |
+| Sender: `receiver fingerprint MISMATCH`                     | The fingerprint does not belong to the public key on the sender. Re-copy `receiver_public.pem` and copy the fingerprint printed by the receiver |
+| Sender: `a receiver fingerprint is required`                | Add `--receiver-fingerprint "<64 hex characters>"` in secure mode                                                                               |
+| Receiver: `mode mismatch`                                   | Sender and receiver use different `--mode` values                                                                                               |
+| Receiver: `RSA unwrap failed`                               | The sender used a different public key than the receiver's private key                                                                          |
+| Sender cannot connect                                       | Check the IPs and ports in `common/config.py`, and that the receiver and MITM started first                                                     |
 
 ## Project layout
 
