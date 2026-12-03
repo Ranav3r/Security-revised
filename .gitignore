@@ -1,5 +1,5 @@
 .venv/
-voice_env311/
+tts_env/
 __pycache__/
 *.py[cod]
 .pytest_cache/
