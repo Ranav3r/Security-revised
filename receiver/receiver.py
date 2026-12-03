@@ -43,18 +43,31 @@ def run(mode: str, listen_port: int) -> None:
     listener.settimeout(1.0)
     print(f"[RECEIVER] Mode = {mode.upper()}")
     print(f"[RECEIVER] Waiting for a connection on port {listen_port} ...")
+    conn = None
+    addr = None
+    mode_flag = None
     while True:
         try:
-                conn, addr = listener.accept()
-                break
+            candidate_conn, candidate_addr = listener.accept()
         except TimeoutError:
-                continue
-        
+            continue
+        # Ignore discovery/port-scan probes that connect and send nothing.
+        try:
+            candidate_conn.settimeout(5.0)
+            mode_flag = crypto.recv_exact(candidate_conn, 4)
+            candidate_conn.settimeout(None)
+        except (ConnectionError, TimeoutError) as e:
+            print(f"[RECEIVER] Ignoring connection from {candidate_addr} that sent no "
+                  f"data (likely a port probe/scan): {e}")
+            candidate_conn.close()
+            continue
+        conn, addr = candidate_conn, candidate_addr
+        break
+
     print(f"[RECEIVER] Connected from {addr}")
 
         # ---- Step 1: establish the AES session key --------------------------
     try:
-        mode_flag = crypto.recv_exact(conn, 4)
         if mode_flag == b"WEAK":
             if mode != "weak":
                 raise crypto.ProtocolError(

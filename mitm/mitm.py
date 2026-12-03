@@ -59,6 +59,9 @@ import audio_io  # noqa: E402
 import crypto_utils as crypto  # noqa: E402
 import config  # noqa: E402
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import network_discovery  # noqa: E402
+
 try:
     from player import ClipPlayer  # noqa: E402
 except ImportError:
@@ -302,8 +305,31 @@ if __name__ == "__main__":
                          help="--attack active only (weak mode): which audio corruption to "
                               "apply. mute = silence, reverse = reverse each chunk, "
                               "noise = random static (default).")
+    parser.add_argument("--auto-discover-receiver", action="store_true",
+                         help="Scan the local subnet for the receiver on --receiver-port "
+                              "instead of requiring --receiver-ip. Default: off (manual IP).")
+    parser.add_argument("--subnet", default=None,
+                         help="CIDR subnet to scan when --auto-discover-receiver is used. "
+                              "Omit to auto-detect this machine's own /24.")
     args = parser.parse_args()
 
+        receiver_ip = args.receiver_ip
+    if args.auto_discover_receiver:
+        subnet = args.subnet or network_discovery.get_local_subnet()
+        try:
+            candidates = network_discovery.scan_subnet(subnet, args.receiver_port)
+        except ValueError as e:
+            raise SystemExit(f"[MITM] ERROR: invalid subnet '{subnet}': {e}")
+        if not candidates:
+            raise SystemExit(f"[MITM] ERROR: no receiver found on port "
+                              f"{args.receiver_port} in {subnet}. Use --receiver-ip instead.")
+        if len(candidates) > 1:
+            raise SystemExit(f"[MITM] ERROR: multiple hosts found on port "
+                              f"{args.receiver_port}: {', '.join(candidates)}. "
+                              f"Re-run with --receiver-ip set explicitly.")
+        receiver_ip = candidates[0]
+        print(f"[MITM] Auto-discovered receiver at {receiver_ip}:{args.receiver_port}")
+
     os.makedirs("logs", exist_ok=True)
-    run(args.attack, args.listen_port, args.receiver_ip, args.receiver_port,
+    run(args.attack, args.listen_port, receiver_ip, args.receiver_port,
         args.clip, args.voice_source, args.mic_device_index, args.tamper_mode)
